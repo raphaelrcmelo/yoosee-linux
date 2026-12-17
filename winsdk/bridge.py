@@ -9,7 +9,7 @@ então todas as câmeras abertas dessa conta compartilham um único Register.
 
 Uso: python.exe bridge.py <sdk_dir> <conta.json>
 stdin (uma linha por comando; EOF encerra):
-    open <canal> <devId> <porta_tcp_video> [porta_tcp_audio]
+    open <canal> <devId> <porta_tcp_video> <porta_tcp_audio|0> <definicao 1=SD 2=HD>
     close <canal>
     ptz <canal> <0-3>
 stdout: logs do próprio SDK (incluem o access_token em claro) -> o lado Linux descarta.
@@ -36,7 +36,8 @@ crt.malloc.argtypes = [ctypes.c_size_t]
 crt.calloc.restype = c_void_p
 crt.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
 
-DEFINITION_HD = 2
+DEFINITION_SD = 1  # prévia rápida (640x360, ~1-2s pra 1º quadro, medido em 2026-12-17)
+DEFINITION_HD = 2  # qualidade real (1920x1080 HEVC, mas ~8-13s pro 1º quadro)
 PLAYER_PREPARED = 3
 PLAYER_STOPPED = 7
 PTZ_PAYLOAD = '{{"type":2,"data":{{"dir":{}}}}}'
@@ -178,9 +179,11 @@ audio_decoders: dict[int, "Channel"] = {}
 
 
 class Channel:
-    def __init__(self, name: str, dev_id: str, port: int, audio_port: int | None = None):
+    def __init__(self, name: str, dev_id: str, port: int, audio_port: int | None = None,
+                 definition: int = DEFINITION_HD):
         self.name = name
         self.dev_id = dev_id
+        self.definition = definition
         self.sink = socket.create_connection(("127.0.0.1", port))
         self.audio_sink = socket.create_connection(("127.0.0.1", audio_port)) if audio_port else None
         self.audio_started = False
@@ -209,7 +212,7 @@ class Channel:
             if self.closed:
                 return False
             with sdk_lock:
-                set_resource(self.player, self.dev_id.encode(), 0, DEFINITION_HD, 0)
+                set_resource(self.player, self.dev_id.encode(), 0, self.definition, 0)
                 prepare(self.player)
                 self.waiting_keyframe = True
                 self.param_sets = {}
@@ -361,12 +364,13 @@ if register(get_instance(), std_string(account["access_id"].encode()),
     os._exit(1)
 
 
-def open_channel(name: str, dev_id: str, port: str, audio_port: str | None = None):
+def open_channel(name: str, dev_id: str, port: str, audio_port: str, definition: str):
     old = channels.get(name)
     if old:
         old.close()
     try:
-        channel = Channel(name, dev_id, int(port), int(audio_port) if audio_port else None)
+        channel = Channel(name, dev_id, int(port), int(audio_port) if audio_port != "0" else None,
+                           int(definition))
     except OSError:
         report(name, "ERROR sink")
         return
@@ -378,7 +382,8 @@ def open_channel(name: str, dev_id: str, port: str, audio_port: str | None = Non
 
 for line in sys.stdin:
     parts = line.split()
-    if len(parts) in (4, 5) and parts[0] == "open":
+    # open <canal> <devId> <porta_video> <porta_audio|0> <definicao>
+    if len(parts) == 6 and parts[0] == "open":
         threading.Thread(target=open_channel, args=parts[1:], daemon=True).start()
     elif len(parts) == 2 and parts[0] == "close" and parts[1] in channels:
         threading.Thread(target=channels[parts[1]].close, daemon=True).start()

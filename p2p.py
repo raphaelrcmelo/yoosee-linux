@@ -91,10 +91,24 @@ def import_sdk(dll_path: str) -> tuple[bool, str]:
     return True, "Câmeras pela nuvem configuradas."
 
 PTZ_CODES = {"left": 0, "right": 1, "up": 2, "down": 3}
+# Mesmos valores do DEFINITION do winsdk/bridge.py — medido em 2026-12-17: SD chega em
+# ~0,6-2s (640x360), HD em ~8-13s (1920x1080 HEVC). RemoteStream pede SD primeiro pra ter
+# algo na tela rápido, e troca pra HD assim que o canal reabrir nessa definição (nunca em
+# paralelo — ver _start_upgrade).
+DEFINITION_SD = 1
+DEFINITION_HD = 2
 
 
 def available() -> bool:
     return WINE is not None and all(os.path.exists(p) for p in (WIN_PYTHON, os.path.join(SDK_DIR, "IotVideoSDK.dll"), BRIDGE))
+
+
+def prewarm(account_file: str) -> None:
+    """Deixa o login da ponte (Register do SDK) pronto antes de o usuário abrir alguma
+    câmera pela nuvem: a maior parte da demora pra chegar em HD é esse login assíncrono,
+    não o canal da câmera em si — adiantar isso aqui corta bastante da espera depois."""
+    if available():
+        _bridge_for(account_file)
 
 
 def _wine_path(path: str) -> str:
@@ -331,16 +345,30 @@ class RemoteStream:
     QMediaPlayer, um para o vídeo e outro para o áudio (AAC/ADTS). Separados para o vídeo
     não esperar por câmeras sem áudio."""
 
-    def __init__(self, account_file: str, dev_id: str, on_event=None):
+    # Se o 1º quadro não chegar nesse tempo (SD ou HD), desiste da tentativa atual e troca/
+    # tenta de novo — só testei o DEFINITION_SD numa câmera (ver topo do arquivo), e mesmo a
+    # troca pra HD pode travar sozinha num dispositivo específico (visto em 2026-12-17: uma
+    # das 2 câmeras só-nuvem fica em "aguardando vídeo" pra sempre sem isso).
+    OPEN_TIMEOUT = 8.0
+    MAX_HD_RETRIES = 3  # evita tentar pra sempre se o dispositivo nunca cooperar
+
+    def __init__(self, account_file: str, dev_id: str, on_event=None, upgrade_video: bool = True):
         self.account_file = account_file
         self.dev_id = dev_id
         self.on_event = on_event
+        self.upgrade_video = upgrade_video  # False no áudio híbrido: ninguém olha esse vídeo
         self.channel = str(next(_channel_ids))
         self.bridge: _Bridge | None = None
         self.video_relay: _RawRelay | None = None
         self.audio_relay: _RawRelay | None = None
         self.url: str | None = None
         self.audio_url: str | None = None
+        # fases: "sd" (prévia) -> "await_hd" (pediu a troca, esperando confirmar) -> "hd"
+        # (confirmada; depois disso, "STATE video" é só reconexão interna do SDK no mesmo
+        # canal — não precisa trocar a fonte do QMediaPlayer de novo, como já era antes)
+        self._phase = "sd" if upgrade_video else "hd"
+        self._hd_retries = 0
+        self._watchdog: threading.Timer | None = None
 
     def start(self) -> str:
         self.video_relay = _RawRelay()
@@ -349,15 +377,79 @@ class RemoteStream:
         self.bridge.attach(self.channel, self._event)
         # Pedir pro SDK abrir várias câmeras quase ao mesmo tempo (mesma conta) faz
         # algumas travarem sem nunca conectar — espaça os comandos "open" de verdade.
+        # Abre em SD primeiro (rápido, ~1-2s); _go_hd troca pra HD assim que esse 1º quadro
+        # chegar (ou se a prévia demorar demais, ver OPEN_TIMEOUT).
         _throttle_cloud_open(self.bridge, f"open {self.channel} {self.dev_id} "
-                             f"{self.video_relay.bridge_port} {self.audio_relay.bridge_port}")
+                             f"{self.video_relay.bridge_port} {self.audio_relay.bridge_port} {DEFINITION_SD}")
         self.url = f"tcp://127.0.0.1:{self.video_relay.player_port}"
         self.audio_url = f"tcp://127.0.0.1:{self.audio_relay.player_port}"
+        self._arm_watchdog()
         return self.url
 
+    def _arm_watchdog(self):
+        self._cancel_watchdog()
+        self._watchdog = threading.Timer(self.OPEN_TIMEOUT, self._on_timeout)
+        self._watchdog.daemon = True
+        self._watchdog.start()
+
+    def _cancel_watchdog(self):
+        if self._watchdog:
+            self._watchdog.cancel()
+            self._watchdog = None
+
+    def _on_timeout(self):
+        if self._phase == "sd":
+            self._go_hd()
+        elif self._phase == "await_hd" and self._hd_retries < self.MAX_HD_RETRIES:
+            # a própria troca pra HD travou (visto em 2026-12-17 com um modelo específico):
+            # tenta reabrir em HD de novo, em vez de deixar "aguardando vídeo" pra sempre
+            self._hd_retries += 1
+            self._go_hd()
+        # já esgotou as tentativas: desiste de mexer mais e deixa como está (o que já
+        # estiver na tela continua, só não tenta mudar de qualidade de novo sozinho)
+
     def _event(self, event: str):
+        if event == "STATE video":
+            self._cancel_watchdog()
+            if self._phase == "sd":
+                # 1º quadro: ainda em SD. Reporta normal (a tela já abre com isso) e troca
+                # pra HD em seguida — NUNCA em paralelo: dois canais abertos ao mesmo tempo
+                # pra mesma câmera trava a ponte inteira (e derruba as outras câmeras da
+                # mesma conta também — testado em 2026-12-17). Por isso troca sequencial:
+                # fecha o canal SD e abre o mesmo nome de novo, já em HD.
+                if self.on_event:
+                    self.on_event(event)
+                self._go_hd()
+                return
+            if self._phase == "await_hd":
+                # troca pra HD confirmada (mesmo nome de canal, dados novos) — ou, se a
+                # prévia nunca chegou (1º timeout), é o 1º vídeo de todos mesmo
+                self._phase = "hd"
+                if self.on_event:
+                    self.on_event("STATE upgraded")
+                return
+            # fase "hd" já confirmada: isso é só uma reconexão interna do SDK no MESMO
+            # canal (a ligação com o relay não muda) — não repassa de novo pra não ficar
+            # recarregando a fonte do vídeo à toa (piscava a imagem, visto em 2026-12-17)
+            return
         if self.on_event:
             self.on_event(event)
+
+    def _go_hd(self):
+        self._phase = "await_hd"
+        if not self.bridge or not self.bridge.alive():
+            return
+        old_video, old_audio = self.video_relay, self.audio_relay
+        self.video_relay = _RawRelay()
+        self.audio_relay = _RawRelay()
+        self.url = f"tcp://127.0.0.1:{self.video_relay.player_port}"
+        self.audio_url = f"tcp://127.0.0.1:{self.audio_relay.player_port}"
+        # mesmo nome de canal: a ponte fecha o canal anterior sozinha antes de abrir este
+        # (open_channel já faz isso), então nunca ficam 2 abertos ao mesmo tempo
+        _throttle_cloud_open(self.bridge, f"open {self.channel} {self.dev_id} "
+                             f"{self.video_relay.bridge_port} {self.audio_relay.bridge_port} {DEFINITION_HD}")
+        self._arm_watchdog()
+        threading.Timer(1.0, lambda: (old_video.stop(), old_audio.stop())).start()
 
     def ptz(self, direction: str) -> bool:
         if not self.bridge or not self.bridge.alive():
@@ -365,6 +457,7 @@ class RemoteStream:
         return self.bridge.send(f"ptz {self.channel} {PTZ_CODES[direction]}")
 
     def stop(self):
+        self._cancel_watchdog()
         if self.bridge:
             self.bridge.send(f"close {self.channel}")
             self.bridge.detach(self.channel)

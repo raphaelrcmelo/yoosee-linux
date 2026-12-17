@@ -493,6 +493,9 @@ class ChannelView(QFrame):
         self.awaiting_login = False
         self._bridge_retries = 0
         self.quality = "main"
+        # guarda o cadastro de LAN independente do modo atual: _open_cloud zera self.lan,
+        # mas o botão de qualidade precisa saber que ainda existe um RTSP pra onde voltar
+        self._lan_camera: store.LanCamera | None = None
 
         header = QWidget(objectName="channelHeader")
         self.title = QLabel(objectName="chTitle")
@@ -599,10 +602,17 @@ class ChannelView(QFrame):
             self._bridge_retries = 0
         self.device = device
         self.account_file = account_file
+        self._lan_camera = camera
         self._refresh_header()
         self._begin_loading()
         if not camera:
             self._open_cloud()
+            return
+        if self.quality == "cloud" and account_file and p2p.available():
+            # usuário pediu pra forçar a nuvem mesmo com a câmera alcançável na LAN —
+            # o perfil RTSP dela está travado numa resolução pior que a da nuvem (ver
+            # ARQUITETURA.md, câmeras com firmware que ignora SetVideoEncoderConfiguration)
+            self._open_cloud("qualidade sob demanda")
             return
         self.state.setText("conectando…")
 
@@ -636,7 +646,8 @@ class ChannelView(QFrame):
         device, account_file = self.device, self.account_file
         stream = p2p.RemoteStream(account_file, device["devId"],
                                   lambda event: _dispatcher.invoke.emit(
-                                      lambda e: self._on_hybrid_audio_event(stream, e), event))
+                                      lambda e: self._on_hybrid_audio_event(stream, e), event),
+                                  upgrade_video=False)  # ninguém olha esse vídeo, só o áudio
         self.remote_audio_only = stream
         stream.start()
 
@@ -690,6 +701,18 @@ class ChannelView(QFrame):
             self.player.setSource(QUrl(stream.url))
             self.body.setCurrentWidget(self.video)
             self.player.play()
+        elif event == "STATE upgraded":
+            # a prévia (SD) já estava na tela (ou, se ela nunca chegou dentro do
+            # SD_TIMEOUT, este é o 1º vídeo mesmo — daí o setCurrentWidget aqui também).
+            # Troca pra HD assim que ficar pronta: o canal SD foi fechado e reaberto em HD
+            # (p2p.py nunca abre os dois ao mesmo tempo — trava a ponte), então vídeo E
+            # áudio têm porta nova agora.
+            self.catchup.arm()
+            self.player.setSource(QUrl(stream.url))
+            self.body.setCurrentWidget(self.video)
+            self.player.play()
+            self.audio_player.setSource(QUrl(stream.audio_url))
+            self.audio_player.play()
         elif event.startswith("STATE audio") and self.audio_player.source().isEmpty():
             self.audio_player.setSource(QUrl(stream.audio_url))
             self.audio_player.play()
@@ -739,6 +762,8 @@ class ChannelView(QFrame):
         return self.player.hasAudio()
 
     def effective_quality(self) -> str:
+        if self.quality == "cloud":
+            return "cloud"
         return "main" if self.remote else self.quality
 
     def stop(self):
@@ -759,21 +784,27 @@ class ChannelView(QFrame):
         self._refresh_header()
 
     def toggle_quality(self):
-        if self.remote:
-            return
-        self.quality = "sub" if self.quality == "main" else "main"
-        if self.device and self.lan:
-            self.open(self.device, self.lan, self.account_file)
+        if not self.device or not self._lan_camera:
+            return  # câmera só na nuvem (sem cadastro de LAN): não há o que alternar
+        order = ["main", "sub"]
+        if self.account_file and p2p.available():
+            order.append("cloud")
+        i = order.index(self.quality) if self.quality in order else 0
+        self.quality = order[(i + 1) % len(order)]
+        self.open(self.device, self._lan_camera, self.account_file)
 
     def _refresh_header(self):
         self.title.setText(self.device["remarkName"] if self.device else "")
         self.state.setText("")
         self.header.setVisible(self.device is not None)
 
+    def quality_label(self) -> str:
+        return {"main": "HD", "sub": "SD", "cloud": "Nuvem HD"}[self.effective_quality()]
+
     def _on_status(self, status):
         if status in (QMediaPlayer.BufferedMedia, QMediaPlayer.BufferingMedia) and self.device:
-            quality = "HD" if self.effective_quality() == "main" else "SD"
-            self.state.setText(f"{quality} · nuvem" if self.remote else quality)
+            quality = self.quality_label()
+            self.state.setText(f"{quality} · nuvem" if self.remote and quality != "Nuvem HD" else quality)
         elif status == QMediaPlayer.EndOfMedia and self.device:
             d, lan, acc = self.device, self.lan, self.account_file
             QTimer.singleShot(2000, lambda: self.device is d and self.open(d, lan, acc))
@@ -1058,7 +1089,7 @@ class MainWindow(QMainWindow):
         h.addWidget(self.mute_btn)
 
         self.quality_btn = self._bottombar_btn(text="HD")
-        self.quality_btn.setToolTip("Alternar HD/SD no canal selecionado")
+        self.quality_btn.setToolTip("Alternar HD/SD/Nuvem HD no canal selecionado")
         self.quality_btn.clicked.connect(self.toggle_quality)
         h.addWidget(self.quality_btn)
 
@@ -1082,6 +1113,13 @@ class MainWindow(QMainWindow):
             self.add_account()
         else:
             self.load_devices()
+
+    def _prewarm_cloud(self):
+        """Adianta o login da ponte da nuvem (ver p2p.prewarm) assim que a conta carrega,
+        pra quando o usuário abrir uma câmera em HD pela nuvem a demora já ter sido paga."""
+        account_file = self._account_file()
+        if account_file:
+            run_async(lambda: p2p.prewarm(account_file), lambda _: None)
 
     def _rebuild_account_menu(self):
         menu = self.account_menu
@@ -1160,6 +1198,7 @@ class MainWindow(QMainWindow):
             return
         acc = self.account
         self.sidebar_status.setText("Carregando dispositivos…")
+        self._prewarm_cloud()
 
         def fetch():
             resp = YooseeClient().device_list_pc(acc.access_token, acc.access_id).json()
@@ -1325,7 +1364,10 @@ class MainWindow(QMainWindow):
         if not cam and not p2p.available():
             return False
         ch = self.channels[i]
-        ch.quality = spec.get("quality") if spec.get("quality") in ("main", "sub") else "main"
+        saved_quality = spec.get("quality")
+        if saved_quality == "cloud" and not p2p.available():
+            saved_quality = "main"  # SDK da nuvem não está instalado nesta máquina
+        ch.quality = saved_quality if saved_quality in ("main", "sub", "cloud") else "main"
         ch.open(dev, cam, self._account_file())
         return True
 
@@ -1454,7 +1496,7 @@ class MainWindow(QMainWindow):
             self.selected.set_selected(False)
         self.selected = ch
         ch.set_selected(True)
-        self.quality_btn.setText("HD" if ch.effective_quality() == "main" else "SD")
+        self.quality_btn.setText(ch.quality_label())
         self.mute_btn.setIcon(self.style().standardIcon(
             QStyle.SP_MediaVolumeMuted if ch.is_muted() else QStyle.SP_MediaVolume))
         self._refresh_preset_buttons()
