@@ -484,6 +484,12 @@ class ChannelView(QFrame):
         self.lan: store.LanCamera | None = None
         self.account_file: str | None = None
         self.remote: p2p.RemoteStream | None = None
+        # câmera na LAN + conta na nuvem: o vídeo vem local (RTSP, baixa latência) mas o
+        # áudio local costuma ser G.711 de telefone — este stream extra só busca o AAC da
+        # nuvem pra tocar no lugar (ver _start_hybrid_audio). Fica alguns segundos atrás do
+        # vídeo (latência normal da nuvem), é o preço de trocar sincronismo por fidelidade.
+        self.remote_audio_only: p2p.RemoteStream | None = None
+        self._user_muted = True
         self.awaiting_login = False
         self._bridge_retries = 0
         self.quality = "main"
@@ -618,6 +624,40 @@ class ChannelView(QFrame):
         self.player.setSource(QUrl(rtsp_url(camera, self.quality)))
         self.body.setCurrentWidget(self.video)
         self.player.play()
+        self._start_hybrid_audio()
+
+    def _start_hybrid_audio(self):
+        """Com conta na nuvem disponível, troca o áudio ruim do RTSP local pelo AAC da
+        nuvem (ver comentário em __init__). Se não tiver conta/SDK instalado, não faz nada
+        e o áudio local (self.audio) continua sendo o único, como antes."""
+        if not self.account_file or not p2p.available() or self.remote_audio_only:
+            return
+        self.audio.setMuted(True)  # G.711 local nunca toca junto com o AAC da nuvem
+        device, account_file = self.device, self.account_file
+        stream = p2p.RemoteStream(account_file, device["devId"],
+                                  lambda event: _dispatcher.invoke.emit(
+                                      lambda e: self._on_hybrid_audio_event(stream, e), event))
+        self.remote_audio_only = stream
+        stream.start()
+
+    def _on_hybrid_audio_event(self, stream, event: str):
+        if stream is not self.remote_audio_only:
+            return
+        if event.startswith("STATE audio") and self.audio_player.source().isEmpty():
+            self.audio_player.setSource(QUrl(stream.audio_url))
+            self.remote_audio.setMuted(self._user_muted)
+            self.audio_player.play()
+        elif event.startswith("ERROR") or event == "STATE reconnecting":
+            # é só um extra de qualidade: se falhar, volta pro áudio local em vez de ficar mudo
+            self._stop_hybrid_audio()
+            self.audio.setMuted(self._user_muted)
+
+    def _stop_hybrid_audio(self):
+        if self.remote_audio_only:
+            self.remote_audio_only.stop()
+            self.remote_audio_only = None
+        self.audio_player.stop()
+        self.audio_player.setSource(QUrl())
 
     def _open_cloud(self, reason: str = ""):
         device, account_file = self.device, self.account_file
@@ -680,18 +720,21 @@ class ChannelView(QFrame):
             self.message.emit(f"PTZ falhou em {self.device['remarkName']}")
 
     def is_muted(self) -> bool:
-        return self.audio.isMuted()
+        return self._user_muted
 
     def set_muted(self, muted: bool):
-        self.audio.setMuted(muted)
+        self._user_muted = muted
         self.remote_audio.setMuted(muted)
+        # com áudio híbrido ativo, o G.711 local fica sempre mudo (ver _start_hybrid_audio);
+        # sem ele, segue o toggle normalmente, como antes.
+        self.audio.setMuted(muted or self.remote_audio_only is not None)
 
     def set_audio_device(self, device):
         self.audio.setDevice(device)
         self.remote_audio.setDevice(device)
 
     def has_audio(self) -> bool:
-        if self.remote:
+        if self.remote or self.remote_audio_only:
             return not self.audio_player.source().isEmpty()
         return self.player.hasAudio()
 
@@ -702,6 +745,7 @@ class ChannelView(QFrame):
         if self.remote:
             self.remote.stop()
             self.remote = None
+        self._stop_hybrid_audio()
         self.catchup.reset()
         self._end_loading()
         self.player.stop()
